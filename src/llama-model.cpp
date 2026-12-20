@@ -2620,6 +2620,204 @@ const float * llama_model::tensor_split() const {
     return params.tensor_split;
 }
 
+//
+// xllama: virtual layers
+//
+// A block of layers can run more than once in a row. The extra passes reuse the weights of the block: the
+// model gets more layers to run, not more tensors. Every pass has its own KV cache, like any other layer.
+//
+// spec: "first-last" runs the block twice, "first-lastxN" runs it N times; several blocks are separated by commas
+// and must be in ascending order, without overlaps. Layers are counted from 0.
+//
+
+static bool xllama_parse_uint(const std::string & s, size_t & pos, uint32_t & out) {
+    const size_t start = pos;
+    uint64_t value = 0;
+    while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+        value = value * 10 + (uint64_t) (s[pos] - '0');
+        if (value > 100000) {
+            return false;
+        }
+        pos++;
+    }
+    out = (uint32_t) value;
+    return pos > start;
+}
+
+struct xllama_virtual_layer_plan {
+    std::vector<uint32_t>            order; // for every layer that runs, the index of the layer whose weights are used
+    std::vector<llama_virtual_layer> info;
+};
+
+static xllama_virtual_layer_plan xllama_virtual_layer_plan_from(const std::string & spec, uint32_t n_layer) {
+    static const uint32_t max_passes = 8;
+
+    struct block {
+        uint32_t first;
+        uint32_t last;
+        uint32_t passes;
+    };
+    std::vector<block> blocks;
+
+    size_t pos = 0;
+    while (pos < spec.size()) {
+        block b = { 0, 0, 2 };
+        if (!xllama_parse_uint(spec, pos, b.first) || pos >= spec.size() || spec[pos] != '-') {
+            throw std::runtime_error(format("invalid virtual layers '%s': expected first-last[xN]", spec.c_str()));
+        }
+        pos++;
+        if (!xllama_parse_uint(spec, pos, b.last)) {
+            throw std::runtime_error(format("invalid virtual layers '%s': expected first-last[xN]", spec.c_str()));
+        }
+        if (pos < spec.size() && spec[pos] == 'x') {
+            pos++;
+            if (!xllama_parse_uint(spec, pos, b.passes)) {
+                throw std::runtime_error(format("invalid virtual layers '%s': expected a number of passes after 'x'", spec.c_str()));
+            }
+        }
+        if (pos < spec.size()) {
+            if (spec[pos] != ',' || pos + 1 == spec.size()) {
+                throw std::runtime_error(format("invalid virtual layers '%s': unexpected character at %zu", spec.c_str(), pos));
+            }
+            pos++;
+        }
+        if (b.first > b.last || b.last >= n_layer) {
+            throw std::runtime_error(format("invalid virtual layers '%s': block %u-%u is outside the %u layers of the model",
+                spec.c_str(), b.first, b.last, n_layer));
+        }
+        if (b.last == n_layer - 1) {
+            throw std::runtime_error(format("invalid virtual layers '%s': the last layer cannot be repeated", spec.c_str()));
+        }
+        if (b.passes < 2 || b.passes > max_passes) {
+            throw std::runtime_error(format("invalid virtual layers '%s': passes must be between 2 and %u", spec.c_str(), max_passes));
+        }
+        if (!blocks.empty() && b.first <= blocks.back().last) {
+            throw std::runtime_error(format("invalid virtual layers '%s': blocks must be in ascending order, without overlaps", spec.c_str()));
+        }
+        blocks.push_back(b);
+    }
+
+    xllama_virtual_layer_plan plan;
+    size_t next = 0;
+    uint32_t il = 0;
+    while (il < n_layer) {
+        if (next < blocks.size() && blocks[next].first == il) {
+            const block & b = blocks[next++];
+            for (uint32_t pass = 0; pass < b.passes; pass++) {
+                for (uint32_t i = b.first; i <= b.last; i++) {
+                    llama_virtual_layer vl;
+                    vl.block_len   = (int32_t) (b.last - b.first + 1);
+                    vl.block_start = pass == 0 && i == b.first;
+                    vl.pass_start  = pass > 0 && i == b.first;
+                    vl.block_end   = pass == b.passes - 1 && i == b.last;
+                    plan.order.push_back(i);
+                    plan.info.push_back(vl);
+                }
+            }
+            il = b.last + 1;
+        } else {
+            plan.order.push_back(il++);
+            plan.info.push_back(llama_virtual_layer());
+        }
+    }
+    return plan;
+}
+
+void llama_model::apply_virtual_layers(llama_model_loader & ml) {
+    // an override wins over the metadata of the file. Nothing comes from the environment: the program that
+    // loads the model decides alone how it runs
+    const auto read_setting = [&ml](const char * key) {
+        const auto it = ml.kv_overrides.find(key);
+        if (it != ml.kv_overrides.end() && it->second.tag == LLAMA_KV_OVERRIDE_TYPE_STR) {
+            return std::string(it->second.val_str);
+        }
+        const int64_t kid = gguf_find_key(ml.metadata, key);
+        if (kid >= 0 && gguf_get_kv_type(ml.metadata, kid) == GGUF_TYPE_STRING) {
+            return std::string(gguf_get_val_str(ml.metadata, kid));
+        }
+        return std::string();
+    };
+
+    const std::string spec = read_setting("xllama.virtual_layers");
+    if (spec.empty()) {
+        return;
+    }
+
+    const std::string mode_name = read_setting("xllama.virtual_layers_mode");
+    llama_virtual_layers_mode mode = LLAMA_VIRTUAL_LAYERS_MODE_CARRY;
+    if (mode_name == "naive") {
+        mode = LLAMA_VIRTUAL_LAYERS_MODE_NAIVE;
+    } else if (mode_name == "refine") {
+        mode = LLAMA_VIRTUAL_LAYERS_MODE_REFINE;
+    } else if (!mode_name.empty() && mode_name != "carry") {
+        throw std::runtime_error(format("invalid virtual layers mode '%s': expected naive, carry or refine", mode_name.c_str()));
+    }
+
+    // only where the layer loop has been checked: every per-layer value used by the graph must follow the order
+    if (arch != LLM_ARCH_GEMMA4) {
+        throw std::runtime_error(format("virtual layers are not supported for the architecture '%s'", llm_arch_name(arch)));
+    }
+    const uint32_t n_layer = hparams.n_layer_all;
+    if (hparams.n_layer_nextn != 0 || hparams.n_layer_kv_from_start != (int32_t) n_layer || hparams.n_embd_per_layer != 0) {
+        throw std::runtime_error("virtual layers are not supported with shared KV layers, per-layer embeddings or a next-n head");
+    }
+    if (layers.size() != n_layer || pimpl->dev_layer.size() != n_layer) {
+        throw std::runtime_error("virtual layers: unexpected layer count");
+    }
+
+    const xllama_virtual_layer_plan plan = xllama_virtual_layer_plan_from(spec, n_layer);
+    const std::vector<uint32_t> & order = plan.order;
+    if (order.size() > LLAMA_MAX_LAYERS) {
+        throw std::runtime_error(format("virtual layers: %zu layers to run, the limit is %d", order.size(), LLAMA_MAX_LAYERS));
+    }
+    if (order.size() == n_layer) {
+        return;
+    }
+
+    // the layers are plain tensor pointers: a copy shares the weights
+    std::vector<llama_layer> layers_new;
+    std::vector<impl::layer_dev> dev_layer_new;
+    layers_new.reserve(order.size());
+    dev_layer_new.reserve(order.size());
+    for (const uint32_t il : order) {
+        layers_new.push_back(layers[il]);
+        dev_layer_new.push_back(pimpl->dev_layer[il]);
+    }
+
+    const auto remap = [&order](auto & values) {
+        const auto old = values;
+        for (size_t i = 0; i < order.size(); i++) {
+            values[i] = old[order[i]];
+        }
+    };
+    remap(hparams.n_head_arr);
+    remap(hparams.n_head_kv_arr);
+    remap(hparams.n_ff_arr);
+    remap(hparams.n_ff_exp_arr);
+    remap(hparams.n_expert_used_arr);
+    remap(hparams.rope_pattern);
+    remap(hparams.is_swa_impl);
+    remap(hparams.swiglu_clamp_exp);
+    remap(hparams.swiglu_clamp_shexp);
+    remap(hparams.swiglu_clamp);
+    // kv_source_impl stays as it is: every layer that runs has its own KV cache
+
+    layers = std::move(layers_new);
+    pimpl->dev_layer = std::move(dev_layer_new);
+    virtual_layers = plan.info;
+    virtual_layers_mode = mode;
+    hparams.n_layer_all = (uint32_t) order.size();
+    hparams.n_layer_kv_from_start = (int32_t) order.size();
+
+    std::string shown;
+    for (const uint32_t il : order) {
+        shown += (shown.empty() ? "" : " ") + std::to_string(il);
+    }
+    LLAMA_LOG_INFO("%s: virtual layers '%s', mode %s: %u layers of weights run as %zu layers\n", __func__, spec.c_str(),
+        mode == LLAMA_VIRTUAL_LAYERS_MODE_NAIVE ? "naive" : mode == LLAMA_VIRTUAL_LAYERS_MODE_REFINE ? "refine" : "carry", n_layer, order.size());
+    LLAMA_LOG_INFO("%s: order = %s\n", __func__, shown.c_str());
+}
+
 uint32_t llama_model::n_gpu_layers() const {
     // note: plus 1 for the "output" layer
     return params.n_gpu_layers >= 0 ? params.n_gpu_layers : hparams.n_layer_all + 1;

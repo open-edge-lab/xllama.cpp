@@ -235,6 +235,20 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_prune_keep = nullptr;
     ggml_tensor * inp_out_ids = prune_shared ? nullptr : build_inp_out_ids();
 
+    // xllama: virtual layers. The input of a repeated block at its first pass and at its current pass
+    ggml_tensor * vl_base     = nullptr;
+    ggml_tensor * vl_pass_inp = nullptr;
+
+    // what is left of a tensor after it has crossed the layers of a block: every layer scales its output
+    const auto vl_faded = [&](ggml_tensor * t, int first, int len) {
+        for (int j = first; j < first + len; ++j) {
+            if (model.layers[j].out_scale) {
+                t = ggml_mul(ctx0, t, model.layers[j].out_scale);
+            }
+        }
+        return t;
+    };
+
     for (int il = 0; il < n_layer; ++il) {
         if (prune_shared && il == (int) hparams.n_layer_kv_from_start) {
             ggml_tensor * full     = inp_attn->self_attn_mask.raw;
@@ -276,6 +290,19 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
 
         const int64_t n_head    = hparams.n_head(il);
         const int64_t n_head_kv = hparams.n_head_kv(il);
+
+        // xllama: virtual layers, the start of a pass
+        const llama_virtual_layer * vl = model.virtual_layers.empty() ? nullptr : &model.virtual_layers[il];
+        if (vl && vl->block_start) {
+            vl_base = inpL;
+        }
+        if (vl && vl->pass_start && vl_base && model.virtual_layers_mode != LLAMA_VIRTUAL_LAYERS_MODE_NAIVE) {
+            // what entered the block has faded by the product of the scales of its layers: it comes back at full
+            // weight, as the first layer of the block has always seen it
+            inpL = ggml_add(ctx0, inpL, ggml_sub(ctx0, vl_base, vl_faded(vl_base, il, vl->block_len)));
+            vl_pass_inp = inpL;
+            cb(inpL, "vl_pass_inp", il);
+        }
 
         res->t_layer_inp[il] = inpL;
 
@@ -466,6 +493,18 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
         if (model.layers[il].out_scale) {
             cur = ggml_mul(ctx0, cur, model.layers[il].out_scale);
             cb(cur, "out_scaled", il);
+        }
+
+        // xllama: virtual layers, the end of the last pass
+        if (vl && vl->block_end && vl_pass_inp && model.virtual_layers_mode == LLAMA_VIRTUAL_LAYERS_MODE_REFINE) {
+            // the last pass started from the input of the block plus the work of the earlier passes: that work
+            // leaves, faded like everything that crosses the block, and the work of the last pass stays
+            cur = ggml_sub(ctx0, cur, vl_faded(ggml_sub(ctx0, vl_pass_inp, vl_base), il - vl->block_len + 1, vl->block_len));
+            cb(cur, "vl_refined", il);
+        }
+        if (vl && vl->block_end) {
+            vl_base     = nullptr;
+            vl_pass_inp = nullptr;
         }
 
         cur = build_cvec(cur, il);

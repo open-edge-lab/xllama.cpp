@@ -814,6 +814,28 @@ struct llama_rope_params {
     ggml_tensor * k_norm  = nullptr; // K norm weight applied after RoPE, a K-shift has to undo it
 };
 
+// xllama: virtual layers. What a layer that runs has to do when its block is repeated
+struct llama_virtual_layer {
+    bool    block_start = false; // first layer of the first pass: the input of the block is remembered
+    bool    pass_start  = false; // first layer of an extra pass
+    bool    block_end   = false; // last layer of the last pass
+    int32_t block_len   = 0;     // layers in one pass of the block, 0 outside a repeated block
+};
+
+// how an extra pass starts. Some models scale the residual stream at the end of every layer (Gemma 4: 0.57-0.82), so
+// what came before the block fades at every pass:
+// - naive:  the output of a pass is the input of the next one, as it is
+// - carry:  the input of the block comes back at the start of an extra pass, at the weight the first layer of the
+//           block expects
+// - refine: like carry, and the last pass replaces the work of the earlier ones instead of adding to it
+// (tried and dropped: giving the faded input back at the end of the pass instead of at its start. On Gemma 4 a block
+// of three middle layers answers 34 probe questions out of 120 that way, 71 with carry)
+enum llama_virtual_layers_mode {
+    LLAMA_VIRTUAL_LAYERS_MODE_NAIVE  = 0,
+    LLAMA_VIRTUAL_LAYERS_MODE_CARRY  = 1,
+    LLAMA_VIRTUAL_LAYERS_MODE_REFINE = 2,
+};
+
 struct llama_model {
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;
@@ -1083,6 +1105,15 @@ struct llama_model {
     virtual void load_hparams(llama_model_loader & ml) = 0;
     virtual void load_vocab  (llama_model_loader & ml) = 0;
     virtual bool load_tensors(llama_model_loader & ml) = 0; // returns false if cancelled by progress_callback
+
+    // xllama: runs blocks of layers more than once, reusing their weights ("virtual layers").
+    // the spec comes from the key "xllama.virtual_layers" (GGUF metadata or --override-kv), never from the
+    // environment; must be called after the tensors are loaded
+    void apply_virtual_layers(llama_model_loader & ml);
+
+    // xllama: empty when no block is repeated, else one entry for every layer that runs
+    std::vector<llama_virtual_layer> virtual_layers;
+    llama_virtual_layers_mode        virtual_layers_mode = LLAMA_VIRTUAL_LAYERS_MODE_CARRY;
 
     // model must define these
     virtual void load_arch_hparams(llama_model_loader & ml) = 0;

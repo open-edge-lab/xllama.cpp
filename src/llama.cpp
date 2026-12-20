@@ -369,6 +369,12 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
             return {-2, nullptr};
         }
 
+        try {
+            model->apply_virtual_layers(ml);
+        } catch (const std::exception & e) {
+            throw std::runtime_error("error applying virtual layers: " + std::string(e.what()));
+        }
+
         return {0, model_ptr.release()};
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading model: %s\n", __func__, err.what());
