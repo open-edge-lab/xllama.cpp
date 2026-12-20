@@ -374,6 +374,19 @@ struct llama_layer {
     struct ggml_tensor * ffn_up_exps_b     = nullptr;
     struct ggml_tensor * ffn_gate_up_exps_b = nullptr;
 
+    // xllama: the experts of a layer in a hot and a cold tensor, each with its own type; the maps give, for each expert
+    // of the router, its row in the hot or in the cold tensors, and -1 when it is in the other one
+    struct ggml_tensor * ffn_gate_up_exps_hot  = nullptr;
+    struct ggml_tensor * ffn_gate_up_exps_cold = nullptr;
+    struct ggml_tensor * ffn_gate_exps_hot     = nullptr;
+    struct ggml_tensor * ffn_gate_exps_cold    = nullptr;
+    struct ggml_tensor * ffn_up_exps_hot       = nullptr;
+    struct ggml_tensor * ffn_up_exps_cold      = nullptr;
+    struct ggml_tensor * ffn_down_exps_hot     = nullptr;
+    struct ggml_tensor * ffn_down_exps_cold    = nullptr;
+    struct ggml_tensor * ffn_exps_hot_ids      = nullptr;
+    struct ggml_tensor * ffn_exps_cold_ids     = nullptr;
+
     // ff MoE latent proj
     struct ggml_tensor * ffn_latent_down = nullptr;
     struct ggml_tensor * ffn_latent_up   = nullptr;
@@ -1129,6 +1142,11 @@ struct llama_model_base : public llama_model {
 
     // helper: try merged gate_up_exps first, fall back to separate gate and up
     void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,
+                int64_t n_ff_, int64_t n_expert_, int flags);
+
+    // xllama: load the hot and cold experts of a split layer and their maps;
+    // returns false, creating nothing, when the file does not split this layer
+    bool create_tensor_moe_split(llama_layer & layer, int bid, int64_t n_embd_,
                 int64_t n_ff_, int64_t n_expert_, int flags);
 
     // helper: try to load merged qkv first, fall back to separate q, k, v
