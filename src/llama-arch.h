@@ -974,6 +974,17 @@ enum llm_tensor {
     LLM_TENSOR_ATTN_V_GATE,
     LLM_TENSOR_ATTN_V_EXPS,
     LLM_TENSOR_OUTPUT_LEXICAL, // Clef: Maps to the same tensor as LLM_TENSOR_OUTPUT but uses GET_ROWS operation
+    // xllama: experts split in a hot and a cold tensor, see create_tensor_moe_split
+    LLM_TENSOR_FFN_GATE_UP_EXPS_HOT,
+    LLM_TENSOR_FFN_GATE_UP_EXPS_COLD,
+    LLM_TENSOR_FFN_GATE_EXPS_HOT,
+    LLM_TENSOR_FFN_GATE_EXPS_COLD,
+    LLM_TENSOR_FFN_UP_EXPS_HOT,
+    LLM_TENSOR_FFN_UP_EXPS_COLD,
+    LLM_TENSOR_FFN_DOWN_EXPS_HOT,
+    LLM_TENSOR_FFN_DOWN_EXPS_COLD,
+    LLM_TENSOR_FFN_EXPS_HOT_IDS,
+    LLM_TENSOR_FFN_EXPS_COLD_IDS,
 };
 
 

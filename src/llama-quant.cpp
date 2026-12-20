@@ -146,7 +146,9 @@ static tensor_category tensor_get_category(const std::string & tensor_name) {
 // check if tensor is a MoE expert tensor (used by GGML_OP_MUL_MAT_ID)
 static bool tensor_is_expert(const std::string & tensor_name) {
     return tensor_name.find("_exps.")   != std::string::npos ||
-           tensor_name.find("_chexps.") != std::string::npos;
+           tensor_name.find("_chexps.") != std::string::npos ||
+           tensor_name.find("_exps_hot.")  != std::string::npos || // xllama: moe split
+           tensor_name.find("_exps_cold.") != std::string::npos;
 }
 
 // check if category is for attention-v-like tensors (more sensitive to quantization)

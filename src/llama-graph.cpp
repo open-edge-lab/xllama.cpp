@@ -2586,7 +2586,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         selected_experts = build_inp_moe_ids(n_expert_used, n_tokens);
 
         // host experts: compute the ids on the device, as the router ids are, because the MoE cache and the expert copy read them there
-        if (down_exps->buffer && ggml_backend_buffer_is_host(down_exps->buffer)) {
+        // xllama: a split layer has no down_exps
+        if (down_exps != nullptr && down_exps->buffer && ggml_backend_buffer_is_host(down_exps->buffer)) {
             selected_experts = ggml_cont(ctx0, selected_experts);
         }
     }
@@ -2595,7 +2596,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_build_forward_expand(gf, cur);
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
-    const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
+    // xllama: the layer keeps its experts in a hot and a cold tensor, see build_split_experts
+    const llama_layer * moe_split = il >= 0 && il < (int) model.layers.size() && model.layers[il].ffn_exps_hot_ids != nullptr ?
+        &model.layers[il] : nullptr;
+    // the MoE cache does not know the split tensors: a split layer reads its experts where they are
+    const llama_moe_cache_lookup cache = moe_cache == nullptr || moe_split != nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
@@ -2758,7 +2763,38 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return experts;
     };
 
-    ggml_tensor * experts = cache.slots == nullptr ?
+    // xllama: moe split
+    // The router ids pass through the two maps of the layer and select the rows of the hot and of the cold tensors; an
+    // id of -1 skips its slot and zeroes the row of the result (scale included), so each selected expert is computed
+    // once, in the tensor that holds it, and the sum of the two results is the result of the layer before the split.
+    auto build_split_experts = [&]() {
+        GGML_ASSERT(!gate_up_exps_b && !up_exps_b && !gate_exps_b && !down_exps_b && "moe split: expert biases are not supported");
+        const int64_t n_slots = selected_experts->ne[0];
+        const int64_t n_rows  = selected_experts->ne[1];
+        ggml_tensor * router_ids = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+        router_ids = ggml_reshape_1d(ctx0, router_ids, n_slots * n_rows);
+        auto build_group = [&](ggml_tensor * map, ggml_tensor * group_gate_up, ggml_tensor * group_up, ggml_tensor * group_gate,
+                ggml_tensor * group_down, const char * name) {
+            ggml_tensor * ids = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, map, 1, map->ne[0]), router_ids); // [1, n_slots * n_rows]
+            ids = ggml_reshape_2d(ctx0, ids, n_slots, n_rows);
+            cb(ids, name, il);
+            // build_experts reads these four by reference
+            gate_up_exps = group_gate_up;
+            up_exps      = group_up;
+            gate_exps    = group_gate;
+            down_exps    = group_down;
+            return build_experts(cur, ids, nullptr, true);
+        };
+        ggml_tensor * hot  = build_group(moe_split->ffn_exps_hot_ids, moe_split->ffn_gate_up_exps_hot, moe_split->ffn_up_exps_hot,
+            moe_split->ffn_gate_exps_hot, moe_split->ffn_down_exps_hot, "ffn_moe_hot_ids");
+        ggml_tensor * cold = build_group(moe_split->ffn_exps_cold_ids, moe_split->ffn_gate_up_exps_cold, moe_split->ffn_up_exps_cold,
+            moe_split->ffn_gate_exps_cold, moe_split->ffn_down_exps_cold, "ffn_moe_cold_ids");
+        ggml_tensor * res = ggml_add(ctx0, hot, cold);
+        cb(res, "ffn_moe_down_split", il);
+        return res;
+    };
+
+    ggml_tensor * experts = moe_split != nullptr ? build_split_experts() : cache.slots == nullptr ?
         build_experts(cur, selected_experts, nullptr, true) :
         moe_cache->build_experts(*this, cache, cur, selected_experts,
                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {

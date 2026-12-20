@@ -4443,6 +4443,58 @@ void llama_model_base::create_tensor_gate_up_exps(llama_layer & layer, int bid, 
     }
 }
 
+// xllama: moe split
+// A GGUF tensor has one type only, so a layer that wants its experts at two precisions keeps them in two tensors, the
+// hot and the cold ones, with their own scales (loaded by create_tensor as for any expert weight). The two I32 maps of
+// n_expert values give, for each expert of the router, its row in the hot or in the cold tensors, -1 in the other one;
+// the router is the one of the model, untouched. The numbers of hot and cold experts come from the file.
+bool llama_model_base::create_tensor_moe_split(llama_layer & layer, int bid, int64_t n_embd_, int64_t n_ff_, int64_t n_expert_, int flags) {
+    if (ml == nullptr || ml->get_tensor_meta(tn(LLM_TENSOR_FFN_EXPS_HOT_IDS, "weight", bid).str().c_str()) == nullptr) {
+        return false;
+    }
+    if (flags & TENSOR_SKIP) {
+        throw std::runtime_error(format("moe split: layer %d is skipped, split experts are not supported there", bid));
+    }
+
+    const auto n_experts_in = [&](llm_tensor tensor) -> int64_t {
+        const std::string name = tn(tensor, "weight", bid).str();
+        const ggml_tensor * meta = ml->get_tensor_meta(name.c_str());
+        if (meta == nullptr) {
+            throw std::runtime_error(format("moe split: tensor %s is missing", name.c_str()));
+        }
+        return meta->ne[2];
+    };
+    const int64_t n_hot  = n_experts_in(LLM_TENSOR_FFN_DOWN_EXPS_HOT);
+    const int64_t n_cold = n_experts_in(LLM_TENSOR_FFN_DOWN_EXPS_COLD);
+    if (n_hot < 1 || n_cold < 1 || n_hot + n_cold != n_expert_) {
+        throw std::runtime_error(format("moe split: layer %d has %lld hot and %lld cold experts, the router has %lld",
+            bid, (long long) n_hot, (long long) n_cold, (long long) n_expert_));
+    }
+
+    layer.ffn_exps_hot_ids  = create_tensor(tn(LLM_TENSOR_FFN_EXPS_HOT_IDS,  "weight", bid), {n_expert_}, flags);
+    layer.ffn_exps_cold_ids = create_tensor(tn(LLM_TENSOR_FFN_EXPS_COLD_IDS, "weight", bid), {n_expert_}, flags);
+    if (layer.ffn_exps_hot_ids->type != GGML_TYPE_I32 || layer.ffn_exps_cold_ids->type != GGML_TYPE_I32) {
+        throw std::runtime_error(format("moe split: the expert maps of layer %d must be I32", bid));
+    }
+
+    const auto create_group = [&](llm_tensor gate_up, llm_tensor gate, llm_tensor up, llm_tensor down, int64_t n_group,
+            ggml_tensor *& gate_up_t, ggml_tensor *& gate_t, ggml_tensor *& up_t, ggml_tensor *& down_t) {
+        gate_up_t = create_tensor(tn(gate_up, "weight", bid), {n_embd_, n_ff_ * 2, n_group}, TENSOR_NOT_REQUIRED);
+        if (gate_up_t == nullptr) {
+            gate_t = create_tensor(tn(gate, "weight", bid), {n_embd_, n_ff_, n_group}, flags);
+            up_t   = create_tensor(tn(up,   "weight", bid), {n_embd_, n_ff_, n_group}, flags);
+        }
+        down_t = create_tensor(tn(down, "weight", bid), {n_ff_, n_embd_, n_group}, flags);
+    };
+    create_group(LLM_TENSOR_FFN_GATE_UP_EXPS_HOT, LLM_TENSOR_FFN_GATE_EXPS_HOT, LLM_TENSOR_FFN_UP_EXPS_HOT,
+        LLM_TENSOR_FFN_DOWN_EXPS_HOT, n_hot,
+        layer.ffn_gate_up_exps_hot, layer.ffn_gate_exps_hot, layer.ffn_up_exps_hot, layer.ffn_down_exps_hot);
+    create_group(LLM_TENSOR_FFN_GATE_UP_EXPS_COLD, LLM_TENSOR_FFN_GATE_EXPS_COLD, LLM_TENSOR_FFN_UP_EXPS_COLD,
+        LLM_TENSOR_FFN_DOWN_EXPS_COLD, n_cold,
+        layer.ffn_gate_up_exps_cold, layer.ffn_gate_exps_cold, layer.ffn_up_exps_cold, layer.ffn_down_exps_cold);
+    return true;
+}
+
 void llama_model_base::create_tensor_qkv(llama_layer & layer, int bid,
         int64_t n_embd_, int64_t n_embd_q_, int64_t n_embd_k_, int64_t n_embd_v_,
         int flags) {
